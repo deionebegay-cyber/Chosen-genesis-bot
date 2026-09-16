@@ -2190,8 +2190,14 @@ async def weekly_kings(guild):
     setters,setter_sales,setter_appts,setter_points=setter_king_winners(guild.id,wk)
     closers,closer_score,closer_points=king_winners(guild.id,wk,'closer')
 
-    await set_holders(guild,'👑 Setter King',setters)
-    await set_holders(guild,'👑 Closer King',closers)
+    current_wk=wkey(now().date())
+    setter_manual=(meta_get(guild.id,'manual_king_setter_week')==current_wk)
+    closer_manual=(meta_get(guild.id,'manual_king_closer_week')==current_wk)
+
+    if not setter_manual:
+        await set_holders(guild,'👑 Setter King',setters)
+    if not closer_manual:
+        await set_holders(guild,'👑 Closer King',closers)
 
     for uid in setters:
         if award_badge_count(guild.id,uid,'👑 Setter King',wk):
@@ -2755,6 +2761,19 @@ async def on_ready():
         await restore_daily(g); await refresh_daily_comp(g); await set_live_night_owl(g,dkey()); await refresh_streaks(g)
     for g in bot.guilds:
         await refresh_leaderboard(g)
+
+        # Catch up yesterday if the bot was offline through the 10 PM close.
+        yesterday=awards_now().date()-timedelta(days=1)
+        if yesterday.weekday()!=6:
+            ymeta=meta_get(g.id,f'daily_awards_{yesterday.isoformat()}')
+            if ymeta not in {'posted','empty'}:
+                finalize_missed_checkins_for_date(g,yesterday)
+                finalize_missed_checkouts_for_date(g,yesterday)
+                try:
+                    await post_daily_awards(g,yesterday)
+                except Exception as exc:
+                    print(f'[DAILY CATCHUP STARTUP ERROR] guild={g.id} error={type(exc).__name__}: {exc}')
+
         if awards_now().weekday()!=6 and awards_now().hour>=22:
             finalize_missed_checkins_for_date(g,awards_now().date())
             finalize_missed_checkouts_for_date(g,awards_now().date())
@@ -2771,56 +2790,121 @@ async def on_ready():
         await weekly_kings(g)
         # Restore active challenges and their live messages after Railway restarts.
         await refresh_active_challenges(g)
-        # Official weekly close: Sunday 10 PM Arizona time.
-        # Catch-up behavior: after Sunday 10 PM and throughout Monday, keep
-        # attempting the just-finished week until at least one Manager DM succeeds.
+        # Catch up the most recently completed Monday-Sunday week on ANY restart day.
         n=now()
-        closed_week=None
-        if n.weekday()==6 and n.hour>=22:
-            closed_week=wkey(n.date())
-        elif n.weekday()==0:
-            closed_week=wkey(n.date()-timedelta(days=1))
-        if closed_week:
+        current_week_start=n.date()-timedelta(days=n.date().weekday())
+        previous_sunday=current_week_start-timedelta(days=1)
+        closed_week=wkey(previous_sunday)
+        try:
             await weekly_recap(g,closed_week)
+        except Exception as exc:
+            print(f'[WEEKLY RECAP STARTUP ERROR] guild={g.id} error={type(exc).__name__}: {exc}')
+        try:
             await send_weekly_manager_summary(g,closed_week)
+        except Exception as exc:
+            print(f'[WEEKLY REPORT STARTUP ERROR] guild={g.id} error={type(exc).__name__}: {exc}')
         if now().day==1:
             prev_month_day=now().date().replace(day=1)-timedelta(days=1)
             await monthly_recap(g,prev_month_day)
 
 @tasks.loop(minutes=2)
 async def maintenance():
+    """
+    Resilient scheduler.
+
+    Every automated job is isolated so one Discord/API/database error cannot kill
+    daily awards, weekly recaps, manager reports, Kings, or challenge maintenance.
+    It also catches up missed daily/weekly jobs after Railway downtime.
+    """
     for g in bot.guilds:
-        await finalize_previous_day_badges(g)
-        if meta_get(g.id,'daily_date')!=dkey():
-            await clear_roles(g,DAILY); meta_set(g.id,'daily_date',dkey()); await restore_daily(g)
-        await refresh_streaks(g)
+        async def run_job(label,coro):
+            try:
+                return await coro
+            except Exception as exc:
+                print(
+                    f'[MAINTENANCE ERROR] job={label} guild={g.id} '
+                    f'error={type(exc).__name__}: {exc}'
+                )
+                return None
 
-        # Finalize and announce the day's badges at 10 PM Arizona time.
-        # Sunday is skipped as the bot's existing workday logic treats it as off.
-        if awards_now().weekday()!=6 and awards_now().hour>=22:
-            finalize_missed_checkouts_for_date(g,awards_now().date())
-            await post_daily_awards(g,awards_now().date())
+        # Core daily reconciliation.
+        await run_job('finalize_previous_day_badges',finalize_previous_day_badges(g))
 
-        # Mid-week manager intelligence: Wednesday at 10:00 PM Arizona time.
+        try:
+            if meta_get(g.id,'daily_date')!=dkey():
+                await run_job('clear_daily_roles',clear_roles(g,DAILY))
+                meta_set(g.id,'daily_date',dkey())
+                await run_job('restore_daily',restore_daily(g))
+        except Exception as exc:
+            print(f'[MAINTENANCE ERROR] job=daily_rollover guild={g.id} error={type(exc).__name__}: {exc}')
+
+        await run_job('refresh_streaks',refresh_streaks(g))
+
+        # DAILY CATCH-UP:
+        # If yesterday was a workday and its recap never posted (for example,
+        # Railway was offline from 10 PM through midnight), post it after restart.
+        yesterday=awards_now().date()-timedelta(days=1)
+        if yesterday.weekday()!=6:
+            ykey=f'daily_awards_{yesterday.isoformat()}'
+            if meta_get(g.id,ykey) not in {'posted','empty'}:
+                finalize_missed_checkins_for_date(g,yesterday)
+                finalize_missed_checkouts_for_date(g,yesterday)
+                await run_job(
+                    f'daily_awards_catchup_{yesterday.isoformat()}',
+                    post_daily_awards(g,yesterday)
+                )
+
+        # Normal 10 PM Arizona daily close.
+        today_awards=awards_now()
+        if today_awards.weekday()!=6 and today_awards.hour>=22:
+            finalize_missed_checkins_for_date(g,today_awards.date())
+            finalize_missed_checkouts_for_date(g,today_awards.date())
+            await run_job(
+                f'daily_awards_{today_awards.date().isoformat()}',
+                post_daily_awards(g,today_awards.date())
+            )
+
+        # Mid-week manager intelligence: Wednesday at 10 PM Arizona.
         if now().weekday()==2 and now().hour>=22:
-            await send_midweek_manager_review(g)
+            await run_job('midweek_manager_review',send_midweek_manager_review(g))
 
-        # Keep cosmetic King roles synced all week.
-        await weekly_kings(g)
+        # WEEKLY CATCH-UP:
+        # Always identify the most recently completed Monday-Sunday week.
+        # This runs every day, so a missed Sunday/Monday is repaired even if the
+        # bot does not come back online until Tuesday, Wednesday, etc.
+        today=now().date()
+        current_week_start=today-timedelta(days=today.weekday())
+        previous_sunday=current_week_start-timedelta(days=1)
+        completed_wk=wkey(previous_sunday)
 
-        # Challenge state lives in SQLite; refresh/evaluate it every cycle so
-        # deadlines and message restoration survive worker restarts.
-        await refresh_active_challenges(g)
-        if now().weekday()==0:
-            prev=now().date()-timedelta(days=1)
-            prev_wk=wkey(prev)
-            await weekly_recap(g,prev_wk)
-            await send_weekly_manager_summary(g,prev_wk)
+        await run_job('weekly_kings',weekly_kings(g))
 
-        # On the first day of a new month, recap the month that just ended.
+        if meta_get(g.id,'weekly_recap_posted')!=completed_wk:
+            await run_job(
+                f'weekly_recap_{completed_wk}',
+                weekly_recap(g,completed_wk)
+            )
+
+        if meta_get(g.id,'manager_weekly_sent')!=completed_wk:
+            await run_job(
+                f'weekly_manager_report_{completed_wk}',
+                send_weekly_manager_summary(g,completed_wk)
+            )
+
+        # Challenge state survives restarts.
+        await run_job('refresh_active_challenges',refresh_active_challenges(g))
+
+        # Monthly catch-up on the first day of the new month.
         if now().day==1:
             prev_month_day=now().date().replace(day=1)-timedelta(days=1)
-            await monthly_recap(g,prev_month_day)
+            await run_job('monthly_recap',monthly_recap(g,prev_month_day))
+
+
+@maintenance.error
+async def maintenance_error(exc):
+    # tasks.loop normally stops on an unhandled exception. Individual jobs above
+    # are already isolated; this is a final safety net and a clear Railway log.
+    print(f'[MAINTENANCE LOOP ERROR] {type(exc).__name__}: {exc}')
 
 @maintenance.before_loop
 async def before_maintenance(): await bot.wait_until_ready()
@@ -3309,6 +3393,11 @@ async def setking(
 
     role_name='👑 Setter King' if king.value=='setter' else '👑 Closer King'
     crown_role=await role(interaction.guild,role_name)
+
+    # Remember a manual crown only for the CURRENT week. This prevents the
+    # 2-minute maintenance loop from immediately undoing the manager's choice.
+    # When the next week begins, the key no longer matches and automation resumes.
+    meta_set(interaction.guild.id,f'manual_king_{king.value}_week',wkey(now().date()))
 
     # Cosmetic/manual override only:
     # - remove this specific crown from all current holders
