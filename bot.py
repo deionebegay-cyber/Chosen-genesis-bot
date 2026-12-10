@@ -5751,7 +5751,7 @@ def nd_dates(r):
         if d.weekday()!=6: out.append(d)
         d+=timedelta(days=1)
     return out
-def nd_eligible(m): return not m.bot and (has_named_role(m,'Setter') or has_named_role(m,'Closer'))
+def nd_eligible(m): return not m.bot
 def nd_members(r):
     with con() as c: return c.execute('SELECT * FROM nd_members WHERE cid=? ORDER BY name COLLATE NOCASE',(r['id'],)).fetchall()
 def nd_embeds(r):
