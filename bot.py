@@ -2674,7 +2674,7 @@ def current_badges_for(member):
 
 class Genesis(commands.Bot):
     async def setup_hook(self):
-        setup_db(); maintenance.start()
+        setup_db(); nd_setup(); self.add_view(NDView()); maintenance.start(); nd_loop.start()
         if GUILD_ID:
             g=discord.Object(id=int(GUILD_ID)); self.tree.copy_global_to(guild=g); await self.tree.sync(guild=g)
         else: await self.tree.sync()
@@ -5732,6 +5732,156 @@ async def editstats(
         ephemeral=True
     )
 
+
+# Independent 10-day accountability challenge. One active challenge per guild.
+import asyncio
+nd_locks={}
+def nd_lock(g): return nd_locks.setdefault(g,asyncio.Lock())
+def nd_setup():
+    with con() as c:
+        c.executescript('''CREATE TABLE IF NOT EXISTS nd_challenges(id INTEGER PRIMARY KEY AUTOINCREMENT,guild INTEGER,mode TEXT,status TEXT,start TEXT,channel INTEGER,message INTEGER);
+        CREATE TABLE IF NOT EXISTS nd_members(cid INTEGER,uid INTEGER,name TEXT,PRIMARY KEY(cid,uid));
+        CREATE TABLE IF NOT EXISTS nd_days(cid INTEGER,uid INTEGER,day INTEGER,result INTEGER,PRIMARY KEY(cid,uid,day));''')
+def nd_get(g):
+    with con() as c: return c.execute('SELECT * FROM nd_challenges WHERE guild=? ORDER BY id DESC LIMIT 1',(g,)).fetchone()
+def nd_dates(r):
+    if not r['start']: return []
+    d=date.fromisoformat(r['start']); out=[]
+    while len(out)<10:
+        if d.weekday()!=6: out.append(d)
+        d+=timedelta(days=1)
+    return out
+def nd_eligible(m): return not m.bot and (has_named_role(m,'Setter') or has_named_role(m,'Closer'))
+def nd_members(r):
+    with con() as c: return c.execute('SELECT * FROM nd_members WHERE cid=? ORDER BY name COLLATE NOCASE',(r['id'],)).fetchall()
+def nd_embeds(r):
+    dates=nd_dates(r); today=now().date(); members=nd_members(r)
+    with con() as c: results={(x['uid'],x['day']):x['result'] for x in c.execute('SELECT * FROM nd_days WHERE cid=?',(r['id'],))}
+    day=sum(d<=today for d in dates)
+    status='Enrollment open' if r['status']=='joining' else ('Finished' if r['status']=='finished' else f'Day {day}/10'+(' • Sunday off' if today.weekday()==6 else ''))
+    desc=f'**{status} • {len(members)} participants**\nProduction • Development • Personal Discipline\nComplete all three, then press Complete Day.\nDeadline: 11:59 PM Arizona • Sundays excluded.\n🟩 Complete · 🟥 Missed · ⬜ Pending'
+    if dates: desc+=f'\n{dates[0]:%b %d} – {dates[-1]:%b %d}'
+    embeds=[discord.Embed(title='⚔️ 10-DAY NON-NEGOTIABLE CHALLENGE',description=desc)]
+    # Keep within Discord's aggregate 6000-character limit; enrollment capped at 50.
+    for m in members:
+        vals=[results.get((m['uid'],i)) for i in range(1,11)]
+        line=''.join('🟩' if v==1 else '🟥' if v==0 else '⬜' for v in vals)
+        if len(embeds[-1].fields)>=25: embeds.append(discord.Embed(title='Challenge tracker — continued'))
+        embeds[-1].add_field(name=f"{m['name'][:48]} — {vals.count(1)}/10",value=line,inline=False)
+    return embeds
+async def nd_refresh(g,r):
+    ch=g.get_channel(r['channel'])
+    if not ch: raise RuntimeError('10-day tracker channel missing')
+    view=NDView(r['status']) if r['status']!='finished' else None
+    if view and r['status']=='joining' and r['mode']=='everyone': view.remove_item(view.join)
+    try:
+        msg=await ch.fetch_message(r['message']) if r['message'] else None
+        if msg: await msg.edit(embeds=nd_embeds(r),view=view); return
+    except discord.NotFound: pass
+    msg=await ch.send(embeds=nd_embeds(r),view=view)
+    with con() as c: c.execute('UPDATE nd_challenges SET message=? WHERE id=?',(msg.id,r['id']))
+async def nd_tick(g,announce=True):
+    async with nd_lock(g.id):
+        r=nd_get(g.id)
+        if not r or r['status']=='finished': return
+        dates=nd_dates(r); today=now().date(); changed=False; missed=[]; members=nd_members(r)
+        with con() as c:
+            for i,d in enumerate(dates,1):
+                if d>=today: break
+                for m in members:
+                    cur=c.execute('INSERT OR IGNORE INTO nd_days VALUES(?,?,?,0)',(r['id'],m['uid'],i))
+                    if cur.rowcount:
+                        changed=True
+                        if announce and d==today-timedelta(days=1) and now().hour==0 and now().minute<5: missed.append((m['uid'],i))
+            if dates and today>dates[-1]:
+                c.execute("UPDATE nd_challenges SET status='finished' WHERE id=?",(r['id'],)); changed=True
+        # Persist before posting: no replay of old announcements after restart.
+        for uid,i in missed:
+            try: await main(g,content=f'❌ **WORD BROKEN** — <@{uid}> missed Day {i}.')
+            except Exception as exc: print(f'[10DAY ANNOUNCEMENT] {exc}')
+        await nd_refresh(g,nd_get(g.id))
+class NDView(discord.ui.View):
+    def __init__(self,status='all'):
+        super().__init__(timeout=None)
+        if status=='joining': self.remove_item(self.complete)
+        elif status=='active': self.remove_item(self.join); self.remove_item(self.start)
+    async def handle(self,it,action):
+        await it.response.defer(ephemeral=True)
+        g=it.guild
+        if not g: return await it.followup.send('Server only.',ephemeral=True)
+        async with nd_lock(g.id):
+            r=nd_get(g.id)
+            if not r or it.message.id!=r['message']: return await it.followup.send('This tracker is no longer active.',ephemeral=True)
+            uid=it.user.id; today=now().date(); dates=nd_dates(r)
+            members=nd_members(r); enrolled=any(m['uid']==uid for m in members)
+            if action=='join':
+                if r['status']!='joining' or r['mode']!='optin' or not nd_eligible(it.user): return await it.followup.send('Enrollment is closed or you are not eligible.',ephemeral=True)
+                if len(members)>=50 and not enrolled: return await it.followup.send('Challenge is full.',ephemeral=True)
+                with con() as c: c.execute('INSERT OR IGNORE INTO nd_members VALUES(?,?,?)',(r['id'],uid,it.user.display_name))
+                reply='You are enrolled.'
+            elif action=='start':
+                if not is_manager(it.user) or r['status']!='joining' or not members: return await it.followup.send('Manager only; at least one participant required.',ephemeral=True)
+                # Start today unless Sunday, then Monday.
+                if today.weekday()==6: today+=timedelta(days=1)
+                with con() as c: c.execute("UPDATE nd_challenges SET status='active',start=? WHERE id=?",(today.isoformat(),r['id']))
+                reply='Challenge started. Enrollment locked.'
+            else:
+                if r['status']!='active' or not enrolled or today not in dates: return await it.followup.send('No challenge day available for you today.',ephemeral=True)
+                i=dates.index(today)+1
+                with con() as c:
+                    cur=c.execute('INSERT OR IGNORE INTO nd_days VALUES(?,?,?,1)',(r['id'],uid,i)); added=cur.rowcount
+                    score=c.execute('SELECT COUNT(*) FROM nd_days WHERE cid=? AND uid=? AND result=1',(r['id'],uid)).fetchone()[0]
+                if not added: return await it.followup.send('Today is already recorded.',ephemeral=True)
+                reply=f'Day {i} completed! {score}/10.'
+                try: await main(g,content=f'🔥 **WORD KEPT** — <@{uid}> completed all three non-negotiables. Day {i}/10 • Record: {score}/{i}.')
+                except Exception as exc: print(f'[10DAY ANNOUNCEMENT] {exc}')
+            await it.followup.send(reply,ephemeral=True)
+            await nd_refresh(g,nd_get(g.id))
+    @discord.ui.button(label='Join Challenge',style=discord.ButtonStyle.primary,custom_id='nd:join')
+    async def join(self,it:discord.Interaction,button:discord.ui.Button): await self.handle(it,'join')
+    @discord.ui.button(label='Start Challenge',style=discord.ButtonStyle.secondary,custom_id='nd:start')
+    async def start(self,it:discord.Interaction,button:discord.ui.Button): await self.handle(it,'start')
+    @discord.ui.button(label='Complete Day',style=discord.ButtonStyle.success,custom_id='nd:complete')
+    async def complete(self,it:discord.Interaction,button:discord.ui.Button): await self.handle(it,'complete')
+@bot.tree.command(name='10daychallenge',description='Create a 10-day accountability challenge')
+@app_commands.choices(enrollment=[app_commands.Choice(name='Everyone',value='everyone'),app_commands.Choice(name='Opt-In',value='optin')])
+async def nd_create(it:discord.Interaction,enrollment:app_commands.Choice[str]):
+    if not is_manager(it.user): return await it.response.send_message('Manager only.',ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    g=it.guild
+    async with nd_lock(g.id):
+        r=nd_get(g.id)
+        if r and r['status']!='finished': return await it.followup.send('A challenge already exists.',ephemeral=True)
+        ch=await channel(g,'main-chat')
+        if not ch: return await it.followup.send('Missing #main-chat.',ephemeral=True)
+        people=[m for m in g.members if nd_eligible(m)] if enrollment.value=='everyone' else []
+        if len(people)>50: return await it.followup.send('Maximum 50 participants.',ephemeral=True)
+        with con() as c:
+            cid=c.execute("INSERT INTO nd_challenges(guild,mode,status,channel) VALUES(?,?,'joining',?)",(g.id,enrollment.value,ch.id)).lastrowid
+            c.executemany('INSERT INTO nd_members VALUES(?,?,?)',[(cid,m.id,m.display_name) for m in people])
+        await nd_refresh(g,nd_get(g.id))
+        await it.followup.send('Tracker created. Press Start Challenge when ready.',ephemeral=True)
+@bot.tree.command(name='10dayadjust',description='Privately correct a challenge day')
+async def nd_adjust(it:discord.Interaction,member:discord.Member,day:app_commands.Range[int,1,10],completed:bool):
+    if not is_manager(it.user): return await it.response.send_message('Manager only.',ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    async with nd_lock(it.guild.id):
+        r=nd_get(it.guild.id); dates=nd_dates(r) if r else []
+        if not dates or dates[day-1]>now().date() or not any(m['uid']==member.id for m in nd_members(r)): return await it.followup.send('Invalid participant or day.',ephemeral=True)
+        with con() as c: c.execute('INSERT OR REPLACE INTO nd_days VALUES(?,?,?,?)',(r['id'],member.id,day,int(completed)))
+        await nd_refresh(it.guild,r)
+        await it.followup.send('Corrected privately.',ephemeral=True)
+@tasks.loop(minutes=1)
+async def nd_loop():
+    for g in bot.guilds:
+        try: await nd_tick(g)
+        except Exception as exc: print(f'[10DAY ERROR] {type(exc).__name__}: {exc}')
+@nd_loop.before_loop
+async def nd_before():
+    await bot.wait_until_ready()
+    for g in bot.guilds:
+        try: await nd_tick(g,announce=False)
+        except Exception as exc: print(f'[10DAY RECOVERY] {exc}')
 
 if not TOKEN: raise RuntimeError('DISCORD_TOKEN environment variable is missing')
 bot.run(TOKEN)
