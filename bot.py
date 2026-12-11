@@ -339,6 +339,12 @@ def setup_db():
     if 'photo_filename' not in appt_cols:
         c.execute('ALTER TABLE appointment_events ADD COLUMN photo_filename TEXT')
 
+    # Preserve historical sales as unknown, not false.
+    sale_cols={r['name'] for r in c.execute('PRAGMA table_info(sale_events)')}
+    for name,typ in [('same_day_sale','INTEGER'),('photo_url','TEXT'),('photo_filename','TEXT')]:
+        if name not in sale_cols:
+            c.execute(f'ALTER TABLE sale_events ADD COLUMN {name} {typ}')
+
     # migrate old v1 stats safely
     cols={r['name'] for r in c.execute('PRAGMA table_info(stats)')}
     for name,typ in [('closer_sales','INTEGER DEFAULT 0'),('bills','INTEGER DEFAULT 0'),('within_48','INTEGER DEFAULT 0'),('same_day','INTEGER DEFAULT 0')]:
@@ -1085,6 +1091,28 @@ def week_metric_winners(g,week_key,metric):
     best=max(totals.values())
     return [u for u,v in totals.items() if v==best],int(best)
 
+def same_day_sale_summary(guild_id,start,end,user_id=None,kind=None):
+    sql='SELECT COUNT(same_day_sale) known, COALESCE(SUM(same_day_sale),0) yes FROM sale_events WHERE guild_id=? AND local_date BETWEEN ? AND ?'
+    args=[guild_id,start,end]
+    if user_id is not None:
+        sql+=' AND '+('closer_id' if kind=='closer' else 'setter_id')+'=?'
+        args.append(user_id)
+    c=con()
+    row=c.execute(sql,args).fetchone()
+    c.close()
+    known,yes=int(row['known']),int(row['yes'])
+    return f'{yes}/{known} ({yes/known:.1%})' if known else 'No classified sales yet'
+
+
+def add_same_day_stats(e,guild_id,user_id,today,wstart,wend,mstart,mend,ystart,yend):
+    lines=[]
+    for label,start,end in [('Today',today,today),('Week',wstart,wend),('Month',mstart,mend),('Year',ystart,yend),('All-time','0001-01-01','9999-12-31')]:
+        a=same_day_sale_summary(guild_id,start,end,user_id,'setter')
+        b=same_day_sale_summary(guild_id,start,end,user_id,'closer')
+        lines.append(f'**{label}:** Setter {a} • Closer {b}')
+    e.add_field(name='⚡ SAME-DAY SALES (of classified sales)',value='\n'.join(lines),inline=False)
+
+
 async def weekly_recap(guild,week_key):
     if meta_get(guild.id,'weekly_recap_posted')==week_key:
         return
@@ -1157,6 +1185,7 @@ async def weekly_recap(guild,week_key):
             value=f'**{total_badges}**',
             inline=True
         )
+    e.add_field(name='⚡ Same-day sales (of classified sales)',value=same_day_sale_summary(guild.id,start,end),inline=False)
     e.set_footer(text='New week. Same mission.')
     await main(guild,embed=e)
     meta_set(guild.id,'weekly_recap_posted',week_key)
@@ -1322,6 +1351,7 @@ async def post_daily_awards(guild,date_obj=None,force=False):
         inline=False
     )
 
+    e.add_field(name='⚡ Same-day sales (of classified sales)',value=same_day_sale_summary(guild.id,date_text,date_text),inline=False)
     closing=random.choice(DAILY_AWARD_CLOSERS).format(
         sales=sales,
         appointments=appointments
@@ -5044,15 +5074,19 @@ async def apply_daily_sale_badges(guild,member,count,ghost_hunter=False):
     closer='Closer who closed it (leave blank for outside team)',
     outside_team='Turn on if the closer is from another team',
     utility='APS, SRP, etc.',
-    message='Optional message to post with the sale'
+    message='Optional message to post with the sale',
+    same_day='Was this appointment closed the same day?',
+    photo='Optional sale photo'
 )
 async def sale(
     interaction:discord.Interaction,
     setter:discord.Member,
+    same_day:bool,
     outside_team:bool=False,
     closer:discord.Member|None=None,
     utility:str='Unknown',
-    message:str|None=None
+    message:str|None=None,
+    photo:discord.Attachment|None=None
 ):
     if not interaction.guild: return
 
@@ -5062,14 +5096,17 @@ async def sale(
             ephemeral=True
         )
 
+    if photo is not None and not is_image_attachment(photo):
+        return await interaction.response.send_message("Please attach an image file.",ephemeral=True)
+
     n=now(); g=interaction.guild.id
     closer_id=0 if outside_team else closer.id
 
     c=con()
     c.execute(
-        'INSERT INTO sale_events(guild_id,setter_id,closer_id,utility,local_date,local_hour,week_key,created_at) '
-        'VALUES(?,?,?,?,?,?,?,?)',
-        (g,setter.id,closer_id,utility,dkey(n.date()),n.hour,wkey(n.date()),datetime.now(timezone.utc).isoformat())
+        'INSERT INTO sale_events(guild_id,setter_id,closer_id,utility,local_date,local_hour,week_key,created_at,same_day_sale,photo_url,photo_filename) '
+        'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        (g,setter.id,closer_id,utility,dkey(n.date()),n.hour,wkey(n.date()),datetime.now(timezone.utc).isoformat(),int(same_day),photo.url if photo else None,photo.filename if photo else None)
     )
     c.commit(); c.close()
 
@@ -5087,6 +5124,10 @@ async def sale(
     e.add_field(name='🔥 Setter',value=setter.mention)
     e.add_field(name='🤝 Closer',value='**Outside Team**' if outside_team else closer.mention)
     e.add_field(name='⚡ Utility',value=utility.upper())
+
+    e.add_field(name='⚡ Same-day sale',value='Yes' if same_day else 'No')
+    if photo is not None:
+        e.set_image(url=photo.url)
 
     if message and message.strip():
         e.description=(e.description or '')+'\n\n'+message.strip()[:500]
@@ -5172,6 +5213,7 @@ async def mystats(interaction:discord.Interaction):
         title=f'👤 MY STATS — {member.display_name.upper()}',
         timestamp=datetime.now(timezone.utc)
     )
+    add_same_day_stats(e,interaction.guild.id,member.id,today,wstart,wend,mstart,mend,ystart,yend)
     e.add_field(
         name='📅 APPOINTMENTS',
         value=(
@@ -5287,6 +5329,7 @@ async def stats(interaction:discord.Interaction,member:discord.Member):
         title=f'📊 {member.display_name.upper()} — STATS',
         timestamp=datetime.now(timezone.utc)
     )
+    add_same_day_stats(e,interaction.guild.id,member.id,today,wstart,wend,mstart,mend,ystart,yend)
     e.add_field(
         name='📅 APPOINTMENTS',
         value=(
